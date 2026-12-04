@@ -29,6 +29,11 @@ pub struct LanesConfig {
     /// listed role of its own realm goes to the priority lane; everything else
     /// goes to the normal lane.
     pub priority_roles: BTreeMap<String, Vec<String>>,
+    /// Extra worker-pool names for reserved workers. Workers that poll
+    /// `/{name}/work` instead of `/{pool}/work` share this pool's queue and job
+    /// state but take only priority jobs. Only valid on `type: remote` targets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserved_pools: Vec<String>,
 }
 
 fn default_max_priority_streak() -> usize {
@@ -45,6 +50,14 @@ impl LanesConfig {
                 "priority_roles must list at least one role for each realm (and at least one realm)"
                     .to_string(),
             );
+        }
+        let mut seen = std::collections::HashSet::new();
+        for name in &self.reserved_pools {
+            crate::worker_server::validate_pool_name(name)
+                .map_err(|e| format!("reserved_pools: {e}"))?;
+            if !seen.insert(name.as_str()) {
+                return Err(format!("reserved_pools: '{name}' is listed twice"));
+            }
         }
         Ok(())
     }
@@ -191,6 +204,15 @@ impl LaneQueue {
     }
 }
 
+/// A snapshot of a [`LaneQueue`] for metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaneStats {
+    pub priority_depth: usize,
+    pub normal_depth: usize,
+    pub general_parked: usize,
+    pub reserved_parked: usize,
+}
+
 /// Removes a parked waiter on cancellation. If the waiter was already woken,
 /// the wake is passed to another parked worker instead of being lost.
 struct ParkGuard<'a> {
@@ -274,6 +296,24 @@ impl Queue for LaneQueue {
         }
     }
 
+    fn lane_of(&self, job: &Job) -> Option<&'static str> {
+        Some(if self.cfg.is_priority(&job.user) {
+            "priority"
+        } else {
+            "normal"
+        })
+    }
+
+    fn lane_stats(&self) -> Option<LaneStats> {
+        let st = self.lock();
+        Some(LaneStats {
+            priority_depth: st.lanes[PRIORITY].len(),
+            normal_depth: st.lanes[NORMAL].len(),
+            general_parked: st.waiters[0].len(),
+            reserved_parked: st.waiters[1].len(),
+        })
+    }
+
     fn close(&self) {
         let mut st = self.lock();
         st.closed = true;
@@ -294,6 +334,7 @@ mod tests {
         LanesConfig {
             max_priority_streak: streak,
             priority_roles: BTreeMap::from([("ecmwf".to_string(), vec!["priority".to_string()])]),
+            reserved_pools: vec![],
         }
     }
 
@@ -357,6 +398,16 @@ mod tests {
         let mut c = cfg(8);
         c.priority_roles.insert("cds".into(), vec![]);
         assert!(c.validate().is_err());
+
+        let with_pools = |pools: &[&str]| {
+            let mut c = cfg(8);
+            c.reserved_pools = pools.iter().map(|s| s.to_string()).collect();
+            c.validate()
+        };
+        assert!(with_pools(&["prio", "prio_2"]).is_ok());
+        assert!(with_pools(&["prio", "prio"]).unwrap_err().contains("twice"));
+        assert!(with_pools(&["bad/name"]).is_err());
+        assert!(with_pools(&[""]).is_err());
     }
 
     #[tokio::test]

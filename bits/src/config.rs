@@ -1317,6 +1317,45 @@ fn action_from_entry(
     attach_dispatcher(entry_name, type_name, action, settings, silent, ctx)
 }
 
+/// Reserved pool names live in the same URL namespace as target names, and
+/// targets are only registered when a route first uses them, so a clash would
+/// otherwise be decided by registration order. Reject it up front, in both
+/// directions: against every registry target name and against the reserved
+/// pools of every other target.
+fn validate_reserved_pools(
+    entry_name: &str,
+    reserved_pools: &[String],
+    ctx: &ParseContext,
+) -> Result<(), BitsError> {
+    let field = format!("targets.{entry_name}.dispatcher.queue.reserved_pools");
+    for name in reserved_pools {
+        if name == entry_name || ctx.registries.targets.contains_key(name) {
+            return Err(ConfigError::validation(
+                &field,
+                format!("'{name}' is already the name of a target"),
+            )
+            .into());
+        }
+        for (other, def) in &ctx.registries.targets {
+            if other == entry_name {
+                continue;
+            }
+            let claimed = def
+                .pointer("/dispatcher/queue/reserved_pools")
+                .and_then(|v| v.as_array())
+                .is_some_and(|pools| pools.iter().any(|p| p.as_str() == Some(name.as_str())));
+            if claimed {
+                return Err(ConfigError::validation(
+                    &field,
+                    format!("'{name}' is also a reserved pool of target '{other}'"),
+                )
+                .into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn attach_dispatcher(
     entry_name: &str,
     action_name: &str,
@@ -1355,6 +1394,10 @@ fn attach_dispatcher(
             "remote_pool requires a 'remote' target action",
         )
         .into());
+    }
+
+    if let Some(QueueKind::Lanes(lanes)) = &settings.queue {
+        validate_reserved_pools(entry_name, &lanes.reserved_pools, ctx)?;
     }
 
     // A user_limit needs a dispatcher to enforce on; if none was configured

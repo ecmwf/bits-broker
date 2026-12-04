@@ -510,6 +510,14 @@ impl<T: Send + 'static> Dispatcher<T> {
             return Ok(None);
         }
         const DEFAULT_POOL_SIZE: usize = 256;
+        let reserved_pools: Vec<String> = match queue {
+            Some(QueueKind::Lanes(cfg)) => cfg.reserved_pools.clone(),
+            _ => Vec::new(),
+        };
+        if !reserved_pools.is_empty() && !matches!(executor, Some(ExecutorKind::RemotePool { .. }))
+        {
+            return Err("queue.reserved_pools is only valid on `type: remote` targets".to_string());
+        }
         let executor: Arc<dyn Executor<T>> = match executor {
             None => {
                 tracing::debug!(
@@ -548,7 +556,8 @@ impl<T: Send + 'static> Dispatcher<T> {
                 let callback_url = worker_server.callback_url(pool_name);
                 let concrete: Arc<dyn Executor<TargetResult>> = Arc::new(
                     RemotePoolExecutor::new(pool_name, heartbeat_timeout, worker_server)
-                        .with_callback_url(callback_url),
+                        .with_callback_url(callback_url)
+                        .with_reserved_pools(reserved_pools),
                 );
                 let any: Box<dyn Any> = Box::new(concrete);
                 *any.downcast::<Arc<dyn Executor<T>>>().map_err(|_| {

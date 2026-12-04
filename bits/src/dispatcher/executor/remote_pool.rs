@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use axum::{
     Json, Router,
-    extract::{Path, Query, State},
+    extract::{FromRef, Path, Query, State},
     http::{StatusCode, header},
     routing::{get, post},
 };
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::actions::{ActionError, TargetResult};
-use crate::dispatcher::queue::Queue;
+use crate::dispatcher::queue::{Queue, WorkerClass};
 use crate::dispatcher::{DispatchGuard, Executor, PendingMap};
 use crate::metrics;
 use crate::result::JobResult;
@@ -137,6 +137,36 @@ struct RemotePoolState {
     callback_url: Option<String>,
 }
 
+/// Router state: the pool's shared state plus who is asking for work. Each
+/// worker-facing path (the pool's own, and one per reserved pool) gets its own
+/// handle over the same `RemotePoolState`; only `/work` looks at the class.
+#[derive(Clone)]
+struct PoolHandle {
+    state: Arc<RemotePoolState>,
+    class: WorkerClass,
+    pool: Arc<str>,
+}
+
+impl FromRef<PoolHandle> for Arc<RemotePoolState> {
+    fn from_ref(handle: &PoolHandle) -> Self {
+        Arc::clone(&handle.state)
+    }
+}
+
+fn pool_router(handle: PoolHandle) -> Router {
+    Router::new()
+        .route("/work", get(handle_get_work))
+        .route("/heartbeat/{job_id}", post(handle_heartbeat))
+        .route("/complete/data/{job_id}", post(handle_complete_data))
+        .route(
+            "/complete/redirect/{job_id}",
+            post(handle_complete_redirect),
+        )
+        .route("/complete/reject/{job_id}", post(handle_complete_reject))
+        .route("/complete/error/{job_id}", post(handle_complete_error))
+        .with_state(handle)
+}
+
 // ─── HTTP request / response types ────────────────────────────────────────────
 
 #[derive(Deserialize)]
@@ -191,14 +221,14 @@ struct ErrorRequest {
 /// since remote workers do all work externally) and moves the reply channel into
 /// `in_progress`.
 async fn handle_get_work(
-    State(state): State<Arc<RemotePoolState>>,
+    State(PoolHandle { state, class, pool }): State<PoolHandle>,
     Query(params): Query<PollParams>,
 ) -> Result<Json<WorkResponse>, StatusCode> {
     let timeout = Duration::from_millis(params.timeout_ms);
 
     let job = tokio::select! {
         biased;
-        result = state.queue.dequeue() => {
+        result = state.queue.dequeue_for(class) => {
             match result {
                 Some(job) => job,
                 None => return Err(StatusCode::NO_CONTENT),
@@ -222,6 +252,9 @@ async fn handle_get_work(
     };
     drop(permit);
     metrics::record_queue_dequeued(enqueued_at);
+    if let Some(lane) = state.queue.lane_of(&job) {
+        metrics::record_lane_pick(&pool, lane, class.as_str(), enqueued_at);
+    }
 
     if reply_tx.is_closed() {
         // Caller cancelled — drop.
@@ -521,6 +554,7 @@ pub struct RemotePoolExecutor {
     heartbeat_timeout: Duration,
     worker_server: Arc<WorkerServer>,
     callback_url: Option<String>,
+    reserved_pools: Vec<String>,
 }
 
 impl RemotePoolExecutor {
@@ -534,7 +568,15 @@ impl RemotePoolExecutor {
             heartbeat_timeout,
             worker_server,
             callback_url: None,
+            reserved_pools: Vec::new(),
         }
+    }
+
+    /// Extra worker-pool names that share this pool's queue and job state but
+    /// whose workers take only priority-lane jobs (needs a lanes queue).
+    pub fn with_reserved_pools(mut self, reserved_pools: Vec<String>) -> Self {
+        self.reserved_pools = reserved_pools;
+        self
     }
 
     pub fn with_callback_url(mut self, callback_url: Option<String>) -> Self {
@@ -549,6 +591,13 @@ impl Executor<TargetResult> for RemotePoolExecutor {
         queue: Arc<dyn Queue>,
         pending: Arc<PendingMap<TargetResult>>,
     ) -> Result<(), String> {
+        if !self.reserved_pools.is_empty() && queue.lane_stats().is_none() {
+            return Err("remote_pool: reserved_pools needs a `lanes` queue".to_string());
+        }
+        if queue.lane_stats().is_some() {
+            metrics::register_lane_gauges(&self.pool_name, Arc::downgrade(&queue));
+        }
+
         let state = Arc::new(RemotePoolState {
             queue,
             pending,
@@ -557,27 +606,34 @@ impl Executor<TargetResult> for RemotePoolExecutor {
             callback_url: self.callback_url.clone(),
         });
 
-        // HTTP server task.
-        let app = Router::new()
-            .route("/work", get(handle_get_work))
-            .route("/heartbeat/{job_id}", post(handle_heartbeat))
-            .route("/complete/data/{job_id}", post(handle_complete_data))
-            .route(
-                "/complete/redirect/{job_id}",
-                post(handle_complete_redirect),
-            )
-            .route("/complete/reject/{job_id}", post(handle_complete_reject))
-            .route("/complete/error/{job_id}", post(handle_complete_error))
-            .with_state(Arc::clone(&state));
+        // Metrics are labelled with the pool's own name and the worker class, so
+        // reserved paths aggregate with the pool they belong to.
+        let handle = |class: WorkerClass| PoolHandle {
+            state: Arc::clone(&state),
+            class,
+            pool: Arc::from(self.pool_name.as_str()),
+        };
 
         self.worker_server
-            .register_pool(&self.pool_name, app)
+            .register_pool(&self.pool_name, pool_router(handle(WorkerClass::General)))
             .map_err(|e| {
                 format!(
                     "remote_pool: failed to register pool '{}': {e}",
                     self.pool_name
                 )
             })?;
+        // Reserved pools are other doors onto the same state, never replacements
+        // for an existing pool.
+        for name in &self.reserved_pools {
+            self.worker_server
+                .register_pool_exclusive(name, pool_router(handle(WorkerClass::Reserved)))
+                .map_err(|e| {
+                    format!(
+                        "remote_pool: failed to register reserved pool '{name}' for '{}': {e}",
+                        self.pool_name
+                    )
+                })?;
+        }
 
         // Heartbeat reaper task.
         let heartbeat_timeout = self.heartbeat_timeout;

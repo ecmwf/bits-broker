@@ -10,7 +10,7 @@ pub mod lanes;
 pub use age_priority::AgePriorityQueue;
 pub use cost_weighted::CostWeightedQueue;
 pub use fifo::FifoQueue;
-pub use lanes::{LaneQueue, LanesConfig};
+pub use lanes::{LaneQueue, LaneStats, LanesConfig};
 
 use async_trait::async_trait;
 
@@ -110,6 +110,15 @@ pub enum WorkerClass {
     Reserved,
 }
 
+impl WorkerClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerClass::General => "general",
+            WorkerClass::Reserved => "reserved",
+        }
+    }
+}
+
 /// A queue is a pure data structure: items go in via `enqueue` and come out
 /// via `dequeue` in an implementation-defined order (FIFO, priority, etc.).
 ///
@@ -129,6 +138,16 @@ pub trait Queue: Send + Sync {
     /// The default ignores the class.
     async fn dequeue_for(&self, _class: WorkerClass) -> Option<Job> {
         self.dequeue().await
+    }
+
+    /// The lane a job is (or would be) queued in, for queues with lanes.
+    fn lane_of(&self, _job: &Job) -> Option<&'static str> {
+        None
+    }
+
+    /// Lane depths and parked-worker counts, for queues with lanes.
+    fn lane_stats(&self) -> Option<LaneStats> {
+        None
     }
 
     /// Shut the queue down. Future `enqueue` calls are dropped.

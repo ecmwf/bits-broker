@@ -305,3 +305,46 @@ The worker then posts this payload to `/complete/redirect/{job_id}`:
 - Use route dispatchers (for example `queue: cost_weighted`) to control which jobs workers
   receive first.
 - Choose `heartbeat_timeout_secs` to match expected execution time and heartbeat cadence.
+
+## 9) Reserved workers
+
+With a `lanes` queue (see [Priority lanes](configuration.md#priority-lanes)), a remote target can
+list extra pool names in `queue.reserved_pools`:
+
+```yaml
+targets:
+  mars:
+    type: remote
+    dispatcher:
+      queue:
+        type: lanes
+        priority_roles:
+          ecmwf: [priority]
+        reserved_pools: [mars_prio]
+```
+
+Workers that poll `/mars/work` are general workers: they take priority jobs first, then normal
+jobs. Workers that poll `/mars_prio/work` are reserved workers: they take only priority jobs.
+Both paths are the same pool: one queue, one set of in-progress jobs, and every endpoint
+(`work`, `heartbeat`, `complete/*`) exists under both names, so a reserved worker needs nothing
+but a different `BROKER_URL`.
+
+- Reserved capacity is exactly the number of reserved workers. They never take normal jobs, so
+  priority jobs always have somewhere to run, and they never idle behind normal work.
+- If no reserved worker is running, general workers still serve priority jobs.
+- When a priority job arrives and a reserved worker is waiting, that worker gets it in
+  preference to a general worker.
+- Reserved pool names share the namespace of target names: a name already used by a target, or
+  by another target's `reserved_pools`, is a configuration error.
+- Reserved workers must be able to run every priority job. A worker `reject` is not put back in
+  the queue; it moves on to the next route.
+- Queues are per broker and workers move between brokers on every poll, so a priority job can
+  wait for a poll to arrive on its broker. Give reserved workers a short poll timeout
+  (for example 500 ms) to shorten that wait.
+
+Metrics (all labelled with the target's name as `pool`):
+
+- `bits.dispatcher.lane_queue_wait.seconds` by `lane` and worker `class`
+- `bits.dispatcher.lane_depth` by `lane`
+- `bits.dispatcher.lane_workers_parked` by `class`: workers currently waiting for a job, which is
+  what to scale reserved workers on.

@@ -18,6 +18,7 @@ fn lanes(streak: usize) -> QueueKind {
     QueueKind::Lanes(LanesConfig {
         max_priority_streak: streak,
         priority_roles: BTreeMap::from([("ecmwf".to_string(), vec!["priority".to_string()])]),
+        reserved_pools: vec![],
     })
 }
 

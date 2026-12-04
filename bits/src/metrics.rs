@@ -7,12 +7,13 @@
 //! Records measurements using the OpenTelemetry global meter provider.
 //! All instruments are no-ops when no provider is installed (tests, local dev).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::Instant;
 
 use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
 use opentelemetry::{KeyValue, global};
 
+use crate::dispatcher::Queue;
 use crate::result::JobResult;
 
 const METER_NAME: &str = "bits";
@@ -136,6 +137,88 @@ pub fn record_queue_dequeued(enqueued_at: Instant) {
     instruments
         .queue_wait_seconds
         .record(enqueued_at.elapsed().as_secs_f64(), &[]);
+}
+
+const POOL_KEY: &str = "pool";
+const LANE_KEY: &str = "lane";
+const CLASS_KEY: &str = "class";
+
+fn lane_queue_wait() -> &'static Histogram<f64> {
+    static INSTANCE: OnceLock<Histogram<f64>> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        meter()
+            .f64_histogram("bits.dispatcher.lane_queue_wait.seconds")
+            .with_description(
+                "Time a job spent waiting in a lanes queue, by pool, lane and worker class",
+            )
+            .build()
+    })
+}
+
+/// Record a job leaving a lanes queue.
+pub fn record_lane_pick(pool: &str, lane: &'static str, class: &'static str, enqueued_at: Instant) {
+    lane_queue_wait().record(
+        enqueued_at.elapsed().as_secs_f64(),
+        &[
+            KeyValue::new(POOL_KEY, pool.to_owned()),
+            KeyValue::new(LANE_KEY, lane),
+            KeyValue::new(CLASS_KEY, class),
+        ],
+    );
+}
+
+/// Expose a lanes queue's depth per lane and parked workers per class as gauges.
+/// The queue is held weakly, so a dropped dispatcher stops reporting.
+pub fn register_lane_gauges(pool: &str, queue: Weak<dyn Queue>) {
+    let pool_depth = pool.to_owned();
+    let queue_depth = queue.clone();
+    meter()
+        .u64_observable_gauge("bits.dispatcher.lane_depth")
+        .with_description("Jobs waiting in a lanes queue, by lane")
+        .with_callback(move |observer| {
+            let Some(stats) = queue_depth
+                .upgrade()
+                .and_then(|q: Arc<dyn Queue>| q.lane_stats())
+            else {
+                return;
+            };
+            for (lane, n) in [
+                ("priority", stats.priority_depth),
+                ("normal", stats.normal_depth),
+            ] {
+                observer.observe(
+                    n as u64,
+                    &[
+                        KeyValue::new(POOL_KEY, pool_depth.clone()),
+                        KeyValue::new(LANE_KEY, lane),
+                    ],
+                );
+            }
+        })
+        .build();
+
+    let pool_parked = pool.to_owned();
+    meter()
+        .u64_observable_gauge("bits.dispatcher.lane_workers_parked")
+        .with_description("Workers waiting for a job on a lanes queue, by worker class")
+        .with_callback(move |observer| {
+            let Some(stats) = queue.upgrade().and_then(|q: Arc<dyn Queue>| q.lane_stats()) else {
+                return;
+            };
+            for (class, n) in [
+                ("general", stats.general_parked),
+                ("reserved", stats.reserved_parked),
+            ] {
+                observer.observe(
+                    n as u64,
+                    &[
+                        KeyValue::new(POOL_KEY, pool_parked.clone()),
+                        KeyValue::new(CLASS_KEY, class),
+                    ],
+                );
+            }
+        })
+        .build();
 }
 
 /// Call for each stranded item when the dispatcher closes.

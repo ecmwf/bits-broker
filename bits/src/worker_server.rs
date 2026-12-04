@@ -30,7 +30,9 @@ use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
 
-fn validate_pool_name(name: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn validate_pool_name(
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if name.is_empty() {
         return Err("pool name must not be empty".into());
     }
@@ -97,6 +99,27 @@ impl WorkerServer {
 
     pub(crate) fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Like [`register_pool`](Self::register_pool), but fails instead of replacing
+    /// a pool that is already registered under `pool_name`.
+    pub fn register_pool_exclusive(
+        &self,
+        pool_name: &str,
+        router: Router,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        validate_pool_name(pool_name)?;
+        {
+            let mut pools = self.pools.write().unwrap_or_else(|p| p.into_inner());
+            if pools.contains_key(pool_name) {
+                return Err(format!("pool '{pool_name}' is already registered").into());
+            }
+            pools.insert(pool_name.to_string(), router);
+        }
+        tracing::info!(pool = %pool_name, "registered worker pool");
+        self.ensure_started()
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        Ok(())
     }
 
     pub fn register_pool(
@@ -263,6 +286,24 @@ mod tests {
     #[test]
     fn new_creates_without_panic() {
         let _ws = WorkerServer::new("127.0.0.1", 0);
+    }
+
+    #[tokio::test]
+    async fn register_pool_exclusive_refuses_to_replace() {
+        let ws = WorkerServer::new("127.0.0.1", free_port().await);
+        ws.register_pool_exclusive("prio", Router::new()).unwrap();
+        let err = ws
+            .register_pool_exclusive("prio", Router::new())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already registered"), "{err}");
+        // A pool registered the ordinary way is protected too.
+        ws.register_pool("main", Router::new()).unwrap();
+        assert!(ws.register_pool_exclusive("main", Router::new()).is_err());
+        assert!(
+            ws.register_pool_exclusive("bad/name", Router::new())
+                .is_err()
+        );
     }
 
     #[tokio::test]

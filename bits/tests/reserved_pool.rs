@@ -34,6 +34,11 @@ async fn wait_for_server(port: u16) {
 }
 
 fn config(port: u16, advertised: bool) -> String {
+    config_with(port, advertised, 100, "")
+}
+
+/// `extra` is spliced in under `dispatcher:` (indented to match).
+fn config_with(port: u16, advertised: bool, streak: usize, extra: &str) -> String {
     let advertised = if advertised {
         format!("\n    advertised_addr: \"127.0.0.1:{port}\"")
     } else {
@@ -53,11 +58,11 @@ targets:
     dispatcher:
       queue:
         type: lanes
-        max_priority_streak: 100
+        max_priority_streak: {streak}
         priority_roles:
           ecmwf: [priority]
         reserved_pools: [main_prio]
-routes:
+{extra}routes:
   - default:
       - target::main
 "#
@@ -221,6 +226,131 @@ async fn reserved_worker_can_reject_a_job() {
         bits.poll(&handle.id, Some(Duration::from_secs(5))).await,
         PollOutcome::Ready(JobResult::Success { .. })
     ));
+}
+
+// ─── lanes through the broker and HTTP ───────────────────────────────────────
+
+#[tokio::test]
+async fn streak_guard_interleaves_normal_jobs_over_http() {
+    let port = free_port().await;
+    let bits = Bits::from_config(&config_with(port, false, 2, "")).expect("config error");
+    wait_for_server(port).await;
+    let client = Client::new();
+
+    bits.submit(job(100, false)).expect_accepted("submit");
+    for n in 0..4 {
+        bits.submit(job(n, true)).expect_accepted("submit");
+    }
+    let mut order = vec![];
+    for _ in 0..5 {
+        let work = poll(&client, port, "main", 2000).await.unwrap();
+        order.push(work["request"]["n"].as_u64().unwrap());
+    }
+    assert_eq!(order, vec![0, 1, 100, 2, 3]);
+}
+
+#[tokio::test]
+async fn cancelled_priority_job_is_skipped_by_a_reserved_worker() {
+    let port = free_port().await;
+    let bits = make_bits(port);
+    wait_for_server(port).await;
+    let client = Client::new();
+
+    let cancelled = bits.submit(job(1, true)).expect_accepted("submit");
+    let live = bits.submit(job(2, true)).expect_accepted("submit");
+    bits.cancel(&cancelled.id);
+    let _ = bits.poll(&cancelled.id, Some(Duration::from_secs(5))).await;
+
+    // The stale entry may cost one empty poll; the live job must follow.
+    let mut got = None;
+    for _ in 0..3 {
+        if let Some(work) = poll(&client, port, "main_prio", 500).await {
+            got = Some(work);
+            break;
+        }
+    }
+    let work = got.expect("reserved worker never got the live job");
+    assert_eq!(work["job_id"], live.id.as_str());
+    assert!(
+        poll(&client, port, "main_prio", 100).await.is_none(),
+        "the cancelled job must not be handed out"
+    );
+}
+
+#[tokio::test]
+async fn heartbeat_timeout_evicts_a_job_claimed_through_a_reserved_path() {
+    let port = free_port().await;
+    let extra = "      executor:\n        type: remote_pool\n        heartbeat_timeout_secs: 0.1\n";
+    let bits = Bits::from_config(&config_with(port, false, 100, extra)).expect("config error");
+    wait_for_server(port).await;
+    let client = Client::new();
+
+    let handle = bits.submit(job(1, true)).expect_accepted("submit");
+    poll(&client, port, "main_prio", 2000).await.unwrap();
+    // Never heartbeat or complete: the shared reaper must evict it.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    match bits.poll(&handle.id, Some(Duration::from_secs(1))).await {
+        PollOutcome::Ready(JobResult::Failed { .. }) => {}
+        other => panic!("expected Failed after heartbeat timeout, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn user_limit_composes_with_lanes() {
+    let port = free_port().await;
+    let extra = "      user_limit:\n        max: 1\n";
+    let bits = Bits::from_config(&config_with(port, false, 100, extra)).expect("config error");
+    wait_for_server(port).await;
+
+    // The same priority user: the second job is over the cap whichever lane it is in.
+    let first = bits.submit(job(1, true)).expect_accepted("submit");
+    let second = bits.submit(job(2, true)).expect_accepted("submit");
+    match bits.poll(&second.id, Some(Duration::from_secs(2))).await {
+        PollOutcome::Ready(JobResult::RateLimited { .. }) => {}
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    assert!(
+        matches!(
+            bits.poll(&first.id, Some(Duration::from_millis(100))).await,
+            PollOutcome::Pending { .. }
+        ),
+        "the first job stays queued"
+    );
+}
+
+#[tokio::test]
+async fn dropping_bits_releases_parked_workers_on_every_path() {
+    let port = free_port().await;
+    let bits = make_bits(port);
+    wait_for_server(port).await;
+    let client = Client::new();
+
+    let parked: Vec<_> = ["main", "main_prio"]
+        .into_iter()
+        .map(|pool| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .get(format!(
+                        "http://127.0.0.1:{port}/{pool}/work?timeout_ms=30000"
+                    ))
+                    .send()
+                    .await
+                    .map(|r| r.status().as_u16())
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    drop(bits);
+
+    for p in parked {
+        let outcome = tokio::time::timeout(Duration::from_secs(5), p)
+            .await
+            .expect("parked worker was not released by shutdown")
+            .unwrap();
+        // Either an empty poll or a closed connection, but never work.
+        assert!(matches!(outcome, Ok(204) | Err(_)), "{outcome:?}");
+    }
 }
 
 // ─── config validation ────────────────────────────────────────────────────────

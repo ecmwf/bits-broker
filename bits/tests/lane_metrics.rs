@@ -101,7 +101,6 @@ fn job(priority: bool) -> Job {
 
 #[tokio::test]
 async fn lane_metrics_report_depth_parked_workers_and_wait() {
-    let probe = Probe::install();
     let port = {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         l.local_addr().unwrap().port()
@@ -127,7 +126,10 @@ routes:
       - target::main
 "#
     );
+    // Bits is built before the meter provider is installed, as in the real
+    // binaries: the lane gauges must still end up on the provider.
     let bits = Bits::from_config(&config).unwrap();
+    let probe = Probe::install();
     let client = Client::new();
     for _ in 0..100 {
         if client

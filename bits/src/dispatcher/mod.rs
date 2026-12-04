@@ -510,6 +510,9 @@ impl<T: Send + 'static> Dispatcher<T> {
             return Ok(None);
         }
         const DEFAULT_POOL_SIZE: usize = 256;
+        if let Some(QueueKind::Lanes(cfg)) = queue {
+            cfg.validate()?;
+        }
         let reserved_pools: Vec<String> = match queue {
             Some(QueueKind::Lanes(cfg)) => cfg.reserved_pools.clone(),
             _ => Vec::new(),

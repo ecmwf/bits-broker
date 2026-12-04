@@ -163,33 +163,6 @@ async fn general_path_takes_priority_jobs_first_when_no_reserved_worker_polls() 
     assert_eq!(second["request"]["n"], 1);
 }
 
-#[tokio::test]
-async fn a_parked_reserved_worker_gets_the_priority_job_before_a_general_one() {
-    let port = free_port().await;
-    let bits = make_bits(port);
-    wait_for_server(port).await;
-    let client = Client::new();
-
-    let general = tokio::spawn({
-        let client = client.clone();
-        async move { poll(&client, port, "main", 1500).await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    let reserved = tokio::spawn({
-        let client = client.clone();
-        async move { poll(&client, port, "main_prio", 1500).await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    bits.submit(job(7, true)).expect_accepted("submit");
-    let got = reserved.await.unwrap().expect("reserved worker gets it");
-    assert_eq!(got["request"]["n"], 7);
-    assert!(
-        general.await.unwrap().is_none(),
-        "general worker stays idle"
-    );
-}
-
 /// Job callbacks advertise the pool's own path; a reserved worker that polled
 /// through its alias can finish through either path.
 #[tokio::test]

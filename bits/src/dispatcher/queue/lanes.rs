@@ -192,15 +192,17 @@ impl LaneQueue {
     }
 
     /// Number of jobs waiting in the (priority, normal) lanes.
-    pub fn lane_lens(&self) -> (usize, usize) {
-        let st = self.lock();
-        (st.lanes[PRIORITY].len(), st.lanes[NORMAL].len())
+    #[cfg(test)]
+    fn lane_lens(&self) -> (usize, usize) {
+        let s = self.lane_stats().expect("lane queue has stats");
+        (s.priority_depth, s.normal_depth)
     }
 
     /// Number of workers currently parked, as (general, reserved).
-    pub fn parked(&self) -> (usize, usize) {
-        let st = self.lock();
-        (st.waiters[0].len(), st.waiters[1].len())
+    #[cfg(test)]
+    fn parked(&self) -> (usize, usize) {
+        let s = self.lane_stats().expect("lane queue has stats");
+        (s.general_parked, s.reserved_parked)
     }
 }
 
@@ -706,5 +708,109 @@ mod tests {
         let mut got = seen.lock().unwrap().clone();
         got.sort_unstable();
         assert_eq!(got, (0..JOBS).collect::<Vec<_>>());
+    }
+
+    /// Workers wait without any timeout and are aborted and respawned at random
+    /// while producers enqueue bursts. Nothing may be left stranded: once the
+    /// system is quiet, no job may sit in a lane while a worker that could take
+    /// it is parked (that is what a lost wake-up looks like).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_work_stranded_with_long_waits_and_random_aborts() {
+        const JOBS: u64 = 1500;
+        let q = Arc::new(LaneQueue::new(cfg(3)));
+        let seen = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        fn spawn_worker(
+            q: &Arc<LaneQueue>,
+            seen: &Arc<Mutex<Vec<u64>>>,
+            class: WorkerClass,
+        ) -> tokio::task::JoinHandle<()> {
+            let (q, seen) = (q.clone(), seen.clone());
+            tokio::spawn(async move {
+                loop {
+                    match q.dequeue_for(class).await {
+                        Some(j) => seen.lock().unwrap().push(n(&j)),
+                        None => return,
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        }
+        let classes = [
+            WorkerClass::General,
+            WorkerClass::General,
+            WorkerClass::General,
+            WorkerClass::Reserved,
+            WorkerClass::Reserved,
+        ];
+        let workers = Arc::new(Mutex::new(
+            classes
+                .iter()
+                .map(|c| spawn_worker(&q, &seen, *c))
+                .collect::<Vec<_>>(),
+        ));
+
+        let chaos_stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let chaos = tokio::spawn({
+            let (workers, chaos_stop) = (workers.clone(), chaos_stop.clone());
+            let (q, seen) = (q.clone(), seen.clone());
+            async move {
+                let mut tick = 0x9e3779b97f4a7c15u64;
+                while !chaos_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    tick = tick
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let i = ((tick >> 33) % classes.len() as u64) as usize;
+                    workers.lock().unwrap()[i].abort();
+                    tokio::time::sleep(Duration::from_micros((tick >> 40) % 3000)).await;
+                    workers.lock().unwrap()[i] = spawn_worker(&q, &seen, classes[i]);
+                    tokio::time::sleep(Duration::from_micros((tick >> 20) % 200)).await;
+                }
+            }
+        });
+
+        for i in 0..JOBS {
+            q.enqueue(job(i, i % 3 == 0));
+            if i % 20 == 19 {
+                tokio::time::sleep(Duration::from_micros(300)).await;
+            }
+        }
+        chaos_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        chaos.await.unwrap();
+
+        // Quiet: wait until delivery stops, then check nothing is stranded.
+        let mut last = usize::MAX;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = seen.lock().unwrap().len();
+            if now == last {
+                break;
+            }
+            last = now;
+        }
+        // Aborted workers can take a job in the instant before the abort lands;
+        // that job is delivered to a dead task, so only check for stranding.
+        let s = q.lane_stats().unwrap();
+        assert!(
+            s.priority_depth == 0 || (s.general_parked == 0 && s.reserved_parked == 0),
+            "priority job stranded with workers parked: {s:?}"
+        );
+        assert!(
+            s.normal_depth == 0 || s.general_parked == 0,
+            "normal job stranded with a general worker parked: {s:?}"
+        );
+        assert_eq!(
+            (s.priority_depth, s.normal_depth),
+            (0, 0),
+            "jobs left queued although workers of every class are alive: {s:?}"
+        );
+        let mut got = seen.lock().unwrap().clone();
+        let delivered = got.len();
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), delivered, "a job was delivered twice");
+        for w in workers.lock().unwrap().iter() {
+            w.abort();
+        }
     }
 }

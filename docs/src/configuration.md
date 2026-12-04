@@ -175,7 +175,6 @@ targets:
         max_priority_streak: 8        # optional, default 8, must be >= 1
         priority_roles:               # realm -> roles
           ecmwf: [priority, admin]
-        reserved_pools: [backend_prio]  # optional, `type: remote` targets only
 ```
 
 - A job is a priority job when its user's `auth.realm` is listed and `auth.roles`
@@ -183,12 +182,13 @@ targets:
   Everything else, including anonymous users, goes to the normal lane. At least one
   realm with at least one role is required.
 - Workers take priority jobs first. To keep a steady stream of priority jobs from
-  starving normal ones, after `max_priority_streak` priority jobs in a row a worker
-  takes one normal job if any is waiting. Order within a lane is FIFO.
+  starving normal ones, after `max_priority_streak` priority jobs in a row (counted across all
+  the workers polling the queue on that broker) a worker takes one normal job if any is
+  waiting. Order within a lane is FIFO.
 - On its own the lane only changes the order in which queued jobs are picked up. It does
   not reserve capacity: when every worker is busy, a priority job still waits for one to
-  finish. For `type: remote` targets, `reserved_pools` adds reserved workers that do
-  reserve capacity; see [Reserved workers](external-workers.md#9-reserved-workers).
+  finish. On `type: remote` targets, the optional `reserved_pools: [name, ...]` setting adds
+  reserved workers that do reserve capacity; see [Reserved workers](external-workers.md#9-reserved-workers).
 - The queue is per broker, like every queue: ordering is between the jobs queued on
   the same broker.
 - `queue_capacity` and per-user limits apply to both lanes together.

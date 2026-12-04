@@ -124,7 +124,7 @@ struct InProgressJob {
 /// State shared between the HTTP handlers and the executor.
 ///
 /// Holds references to the dispatcher queue and pending map. The `/work`
-/// handler calls `queue.dequeue()` directly when a worker polls.
+/// handler calls `queue.dequeue_for()` directly when a worker polls.
 struct RemotePoolState {
     queue: Arc<dyn Queue>,
     /// Pending map holding work futures and reply channels, keyed by job ID.
@@ -216,7 +216,7 @@ struct ErrorRequest {
 /// Long-poll endpoint. Blocks until a job is dequeued or `timeout_ms` elapses.
 /// Returns 200 + job JSON, or 204 No Content on timeout.
 ///
-/// This handler directly calls `queue.dequeue()` — the queue determines ordering.
+/// This handler directly calls `queue.dequeue_for()` — the queue determines ordering.
 /// After dequeue, it resolves the pending entry (dropping the local work future,
 /// since remote workers do all work externally) and moves the reply channel into
 /// `in_progress`.
@@ -224,6 +224,7 @@ async fn handle_get_work(
     State(PoolHandle { state, class, pool }): State<PoolHandle>,
     Query(params): Query<PollParams>,
 ) -> Result<Json<WorkResponse>, StatusCode> {
+    metrics::ensure_lane_gauges();
     let timeout = Duration::from_millis(params.timeout_ms);
 
     let job = tokio::select! {
@@ -252,9 +253,6 @@ async fn handle_get_work(
     };
     drop(permit);
     metrics::record_queue_dequeued(enqueued_at);
-    if let Some(lane) = state.queue.lane_of(&job) {
-        metrics::record_lane_pick(&pool, lane, class.as_str(), enqueued_at);
-    }
 
     if reply_tx.is_closed() {
         // Caller cancelled — drop.
@@ -285,6 +283,10 @@ async fn handle_get_work(
                 return Err(StatusCode::NO_CONTENT);
             }
         }
+    }
+
+    if let Some(lane) = state.queue.lane_of(&job) {
+        metrics::record_lane_pick(&pool, lane, class.as_str(), enqueued_at);
     }
 
     // Build the one-shot channel for the worker outcome.
@@ -591,12 +593,11 @@ impl Executor<TargetResult> for RemotePoolExecutor {
         queue: Arc<dyn Queue>,
         pending: Arc<PendingMap<TargetResult>>,
     ) -> Result<(), String> {
-        if !self.reserved_pools.is_empty() && queue.lane_stats().is_none() {
+        let has_lanes = queue.lane_stats().is_some();
+        if !self.reserved_pools.is_empty() && !has_lanes {
             return Err("remote_pool: reserved_pools needs a `lanes` queue".to_string());
         }
-        if queue.lane_stats().is_some() {
-            metrics::register_lane_gauges(&self.pool_name, Arc::downgrade(&queue));
-        }
+        let lane_queue = has_lanes.then(|| Arc::downgrade(&queue));
 
         let state = Arc::new(RemotePoolState {
             queue,
@@ -614,25 +615,25 @@ impl Executor<TargetResult> for RemotePoolExecutor {
             pool: Arc::from(self.pool_name.as_str()),
         };
 
+        let mut routers = vec![(
+            self.pool_name.clone(),
+            pool_router(handle(WorkerClass::General)),
+        )];
+        for name in &self.reserved_pools {
+            routers.push((name.clone(), pool_router(handle(WorkerClass::Reserved))));
+        }
+        // The pool's own path keeps its replace-on-register behaviour; reserved
+        // paths must be free, and nothing is registered unless all of them are.
         self.worker_server
-            .register_pool(&self.pool_name, pool_router(handle(WorkerClass::General)))
+            .register_pool_with_reserved(routers)
             .map_err(|e| {
                 format!(
                     "remote_pool: failed to register pool '{}': {e}",
                     self.pool_name
                 )
             })?;
-        // Reserved pools are other doors onto the same state, never replacements
-        // for an existing pool.
-        for name in &self.reserved_pools {
-            self.worker_server
-                .register_pool_exclusive(name, pool_router(handle(WorkerClass::Reserved)))
-                .map_err(|e| {
-                    format!(
-                        "remote_pool: failed to register reserved pool '{name}' for '{}': {e}",
-                        self.pool_name
-                    )
-                })?;
+        if let Some(queue) = lane_queue {
+            metrics::register_lane_queue(&self.pool_name, queue);
         }
 
         // Heartbeat reaper task.

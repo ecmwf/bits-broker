@@ -101,22 +101,34 @@ impl WorkerServer {
         let _ = self.shutdown_tx.send(true);
     }
 
-    /// Like [`register_pool`](Self::register_pool), but fails instead of replacing
-    /// a pool that is already registered under `pool_name`.
-    pub fn register_pool_exclusive(
+    /// Register a pool and the reserved paths that share its state in one step.
+    ///
+    /// The first entry is the pool itself and replaces any pool already registered
+    /// under that name, like [`register_pool`](Self::register_pool). The rest must
+    /// be free (and distinct), and nothing is registered unless all of them are.
+    pub fn register_pool_with_reserved(
         &self,
-        pool_name: &str,
-        router: Router,
+        entries: Vec<(String, Router)>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        validate_pool_name(pool_name)?;
+        for (name, _) in &entries {
+            validate_pool_name(name)?;
+        }
         {
             let mut pools = self.pools.write().unwrap_or_else(|p| p.into_inner());
-            if pools.contains_key(pool_name) {
-                return Err(format!("pool '{pool_name}' is already registered").into());
+            let mut seen = std::collections::HashSet::new();
+            for (i, (name, _)) in entries.iter().enumerate() {
+                if !seen.insert(name.as_str()) {
+                    return Err(format!("pool '{name}' is listed twice").into());
+                }
+                if i > 0 && pools.contains_key(name) {
+                    return Err(format!("pool '{name}' is already registered").into());
+                }
             }
-            pools.insert(pool_name.to_string(), router);
+            for (name, router) in entries {
+                tracing::info!(pool = %name, "registered worker pool");
+                pools.insert(name, router);
+            }
         }
-        tracing::info!(pool = %pool_name, "registered worker pool");
         self.ensure_started()
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
         Ok(())
@@ -289,21 +301,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn register_pool_exclusive_refuses_to_replace() {
+    async fn register_with_reserved_never_replaces_a_reserved_name_and_is_all_or_nothing() {
         let ws = WorkerServer::new("127.0.0.1", free_port().await);
-        ws.register_pool_exclusive("prio", Router::new()).unwrap();
+        let r = Router::new;
+        ws.register_pool_with_reserved(vec![("main".into(), r()), ("prio".into(), r())])
+            .unwrap();
+
+        // A taken reserved name fails and leaves the pool map untouched.
+        ws.register_pool("other", r()).unwrap();
         let err = ws
-            .register_pool_exclusive("prio", Router::new())
+            .register_pool_with_reserved(vec![("main2".into(), r()), ("other".into(), r())])
             .unwrap_err()
             .to_string();
         assert!(err.contains("already registered"), "{err}");
-        // A pool registered the ordinary way is protected too.
-        ws.register_pool("main", Router::new()).unwrap();
-        assert!(ws.register_pool_exclusive("main", Router::new()).is_err());
+        assert!(!available_pools_string(&ws.pools).contains("main2"));
+
         assert!(
-            ws.register_pool_exclusive("bad/name", Router::new())
+            ws.register_pool_with_reserved(vec![("x".into(), r()), ("x".into(), r())])
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+        assert!(
+            ws.register_pool_with_reserved(vec![("ok".into(), r()), ("bad/name".into(), r())])
                 .is_err()
         );
+        assert!(!available_pools_string(&ws.pools).contains("ok"));
+
+        // The pool itself may be re-registered (replace), as with register_pool.
+        ws.register_pool_with_reserved(vec![("main".into(), r())])
+            .unwrap();
     }
 
     #[tokio::test]

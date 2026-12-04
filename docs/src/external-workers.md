@@ -330,7 +330,7 @@ Both paths are the same pool: one queue, one set of in-progress jobs, and every 
 but a different `BROKER_URL`.
 
 - Reserved capacity is exactly the number of reserved workers. They never take normal jobs, so
-  priority jobs always have somewhere to run, and they never idle behind normal work.
+  normal work cannot occupy them, though they can all be busy with priority jobs.
 - If no reserved worker is running, general workers still serve priority jobs.
 - When a priority job arrives and a reserved worker is waiting, that worker gets it in
   preference to a general worker.

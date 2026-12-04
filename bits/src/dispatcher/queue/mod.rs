@@ -79,12 +79,14 @@ impl<'de> serde::Deserialize<'de> for QueueKind {
                         LanesConfig::deserialize(Value::Object(map)).map_err(D::Error::custom)?;
                     cfg.validate().map_err(D::Error::custom)?;
                     Ok(QueueKind::Lanes(cfg))
-                } else if let Some(key) = map.keys().next() {
-                    Err(D::Error::custom(format!(
-                        "queue `{ty}` takes no options (got `{key}`)"
-                    )))
                 } else {
-                    simple(&ty)
+                    let kind = simple(&ty)?;
+                    match map.keys().next() {
+                        Some(key) => Err(D::Error::custom(format!(
+                            "queue `{ty}` takes no options (got `{key}`)"
+                        ))),
+                        None => Ok(kind),
+                    }
                 }
             }
             other => Err(D::Error::invalid_type(

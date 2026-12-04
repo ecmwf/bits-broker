@@ -305,3 +305,114 @@ The worker then posts this payload to `/complete/redirect/{job_id}`:
 - Use route dispatchers (for example `queue: cost_weighted`) to control which jobs workers
   receive first.
 - Choose `heartbeat_timeout_secs` to match expected execution time and heartbeat cadence.
+
+## 9) Reserved workers
+
+Reserved workers are a group of workers that take **only priority jobs**, so priority users always
+have capacity that normal work cannot use. They need a `lanes` queue (see
+[Priority lanes](configuration.md#priority-lanes)).
+
+### What the "reserved pool" is
+
+A reserved pool is **not a second pool**. It is an extra *name* (an alias) for a path on the worker
+server, registered onto the pool you already have:
+
+| Path | Who polls it | Takes |
+|---|---|---|
+| `/mars/work` | general workers | priority jobs first, then normal jobs |
+| `/mars_prio/work` | reserved workers | priority jobs only |
+
+Both names are the same pool: one queue, one set of in-progress jobs, one heartbeat reaper. Every
+worker endpoint (`work`, `heartbeat/{id}`, `complete/*`) exists under both names. You choose the
+alias; it has no settings of its own.
+
+### 1) Configure it on the broker
+
+Add `reserved_pools` to the queue of a `type: remote` target, and say who is a priority user:
+
+```yaml
+bits:
+  worker_server:
+    host: "0.0.0.0"
+    port: 9001
+
+targets:
+  mars:                              # the pool: workers poll /mars/work
+    type: remote
+    dispatcher:
+      queue:
+        type: lanes
+        priority_roles:              # realm -> roles
+          ecmwf: [priority]
+        reserved_pools: [mars_prio]  # the alias: workers poll /mars_prio/work
+
+routes:
+  - default:
+      - target::mars
+```
+
+- `reserved_pools` is a list. Every name in it behaves the same (priority jobs only, same pool);
+  use several names only if you want separate worker groups that you can tell apart by URL.
+- A name may use letters, digits, `_` and `-`. It must not be a target name or another target's
+  reserved pool; the broker refuses to start otherwise.
+- `reserved_pools` is only valid on `type: remote` targets with `queue: {type: lanes}`.
+
+### 2) Start the reserved workers
+
+A reserved worker is an ordinary worker started with the alias in its broker URL. Nothing else
+differs, and no worker code change is needed:
+
+```bash
+# general worker
+my-worker --broker-url http://broker:9001/mars
+# reserved worker
+my-worker --broker-url http://broker:9001/mars_prio --poll-timeout-ms 500
+```
+
+Use the same worker image and the same worker configuration for both, as long as the reserved
+workers can run every priority job (a worker `reject` is not put back in the queue; it moves on to
+the next route).
+
+### 3) Set how many reserved workers there are
+
+The broker has no setting for this. **The reserved capacity is however many workers poll the alias
+path**: with Kubernetes, the replicas of the Deployment whose broker URL ends in the alias, times the
+number of jobs each worker runs at once (its concurrency). Scale that Deployment the way you
+scale any worker pool.
+
+- Reserved workers never take normal jobs, so they sit idle when there is no priority work. That
+  is the price of the guarantee: size the group for the priority load you want to protect, not for
+  the total load.
+- Scale on `bits.dispatcher.lane_workers_parked{class="reserved"}` (workers waiting for work) and
+  `bits.dispatcher.lane_queue_wait.seconds{lane="priority"}`: parked reserved workers staying at
+  zero while priority jobs wait means too few.
+- Queues are per broker and a worker moves between brokers on each poll, so with several broker
+  replicas a priority job can wait a few poll cycles for a poll to land on its broker. A short
+  poll timeout on the reserved workers (for example 500 ms) and a few more workers than the
+  minimum keep that wait small.
+
+### How jobs are matched
+
+- A priority job goes to a parked reserved worker first, so general capacity is kept for normal
+  work. If none is parked, any general worker can take it.
+- With no reserved worker running at all, general workers still serve priority jobs: nothing
+  breaks when the group is scaled to zero, you just lose the guarantee.
+- A normal job is only ever given to a general worker, and general workers take a normal job
+  after every `max_priority_streak` priority jobs so a priority flood cannot starve the normal lane.
+
+### Check it
+
+- The broker logs `registered worker pool` for both `mars` and `mars_prio` at startup.
+- `curl -i 'http://broker:9001/mars_prio/work?timeout_ms=0'` returns `204` (an unknown name
+  returns `404`: a typo in the alias, or a broker without `reserved_pools`).
+- Submit a job as a priority user and as a normal user: the priority job should be picked up by a
+  reserved worker, the normal one only by a general worker. Priority users are identified by
+  `auth.realm` and `auth.roles` on the job's user, as in `priority_roles`.
+
+### Metrics
+
+All labelled with the target's name as `pool`:
+
+- `bits.dispatcher.lane_queue_wait.seconds` by `lane` and worker `class`
+- `bits.dispatcher.lane_depth` by `lane`
+- `bits.dispatcher.lane_workers_parked` by `class`

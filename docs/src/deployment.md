@@ -281,6 +281,9 @@ histograms render as `_bucket`/`_sum`/`_count` series.
 | `bits_route_handle_job_duration_seconds` | histogram | `route_handle`, `outcome` |
 | `bits_dispatcher_queue_depth` | up-down counter | — |
 | `bits_dispatcher_queue_wait_seconds` | histogram | — |
+| `bits_dispatcher_lane_queue_wait_seconds` | histogram | `pool`, `lane`, `class` |
+| `bits_dispatcher_lane_depth` | gauge | `pool`, `lane` |
+| `bits_dispatcher_lane_workers_parked` | gauge | `pool`, `class` |
 
 The `outcome` label takes one of: `success`, `redirect`, `error`, `failed`,
 `overloaded`, `cancelled`, `client_gone`.
@@ -300,7 +303,8 @@ metrics:
   # Boundaries for the job-duration histograms
   # (bits_job_duration_seconds + the route_handle variant).
   duration_buckets: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 25, 60, 120]
-  # Boundaries for the dispatcher queue-wait histogram.
+  # Boundaries for the dispatcher queue-wait histograms
+  # (bits_dispatcher_queue_wait_seconds and bits_dispatcher_lane_queue_wait_seconds).
   queue_wait_buckets: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 30]
 ```
 

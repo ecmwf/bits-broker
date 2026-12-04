@@ -45,6 +45,100 @@ fn queue_kind_deserializes_age_priority() {
 }
 
 #[test]
+fn queue_kind_plain_strings_still_parse() {
+    for (name, expected) in [
+        ("fifo", QueueKind::Fifo),
+        ("cost_weighted", QueueKind::CostWeighted),
+        ("age_priority", QueueKind::AgePriority),
+    ] {
+        let kind: QueueKind = serde_yaml::from_str(name).unwrap();
+        assert_eq!(kind, expected);
+        // The map form with only `type` is accepted too.
+        let kind: QueueKind = serde_yaml::from_str(&format!("type: {name}")).unwrap();
+        assert_eq!(kind, expected);
+    }
+}
+
+#[test]
+fn queue_kind_lanes_parses_with_defaults() {
+    let kind: QueueKind =
+        serde_yaml::from_str("type: lanes\npriority_roles:\n  ecmwf: [priority, admin]").unwrap();
+    let QueueKind::Lanes(cfg) = kind else {
+        panic!("expected lanes");
+    };
+    assert_eq!(cfg.max_priority_streak, 8);
+    assert_eq!(cfg.priority_roles["ecmwf"], vec!["priority", "admin"]);
+}
+
+#[test]
+fn queue_kind_lanes_round_trips() {
+    let kind: QueueKind = serde_yaml::from_str(
+        "type: lanes\nmax_priority_streak: 3\npriority_roles:\n  ecmwf: [priority]",
+    )
+    .unwrap();
+    let json = serde_json::to_value(&kind).unwrap();
+    assert_eq!(json["type"], "lanes");
+    assert_eq!(serde_json::from_value::<QueueKind>(json).unwrap(), kind);
+    assert_eq!(
+        serde_json::to_value(QueueKind::AgePriority).unwrap(),
+        serde_json::json!("age_priority")
+    );
+}
+
+#[test]
+fn queue_kind_rejects_bad_input() {
+    let err = |yaml: &str| {
+        serde_yaml::from_str::<QueueKind>(yaml)
+            .err()
+            .unwrap_or_else(|| panic!("expected an error for {yaml:?}"))
+            .to_string()
+    };
+    assert!(err("lanes").contains("needs options"), "{}", err("lanes"));
+    assert!(err("bogus").contains("unknown variant"), "{}", err("bogus"));
+    assert!(err("{}").contains("type"), "{}", err("{}"));
+    assert!(err("type: fifo\nfoo: 1").contains("takes no options"));
+    assert!(err("type: lanes").contains("priority_roles"));
+    assert!(err("type: lanes\npriority_roles: {}").contains("priority_roles"));
+    assert!(
+        err("type: lanes\nmax_priority_streak: 0\npriority_roles: {ecmwf: [p]}")
+            .contains("at least 1")
+    );
+    assert!(err("type: lanes\nprioriti_roles: {ecmwf: [p]}").contains("unknown field"));
+    assert!(err("[fifo]").contains("queue name"));
+}
+
+#[tokio::test]
+async fn lanes_queue_parses_in_a_route_config() {
+    let config = r#"
+bits:
+  site: tst
+  env: dev
+  worker_server:
+    host: "127.0.0.1"
+    port: 0
+targets:
+  pool:
+    type: remote
+    dispatcher:
+      queue:
+        type: lanes
+        max_priority_streak: 4
+        priority_roles:
+          ecmwf: [priority]
+routes:
+  - default:
+      - target::pool
+"#;
+    assert!(Bits::from_config(config).is_ok());
+
+    let bad = config.replace("[priority]", "[]");
+    assert!(
+        Bits::from_config(&bad).is_err(),
+        "empty role list must be rejected"
+    );
+}
+
+#[test]
 fn remote_pool_config_defaults_apply() {
     let cfg: RemotePoolConfig = serde_yaml::from_str("{}").unwrap();
     assert_eq!(cfg.heartbeat_timeout_secs, 60.0);

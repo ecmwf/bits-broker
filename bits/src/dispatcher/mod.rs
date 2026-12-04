@@ -6,7 +6,10 @@ pub mod executor;
 pub mod queue;
 
 pub use executor::{AsyncPoolExecutor, RemotePoolConfig, RemotePoolExecutor, ThreadPoolExecutor};
-pub use queue::{AgePriorityQueue, CostWeightedQueue, FifoQueue, Queue, QueueKind};
+pub use queue::{
+    AgePriorityQueue, CostWeightedQueue, FifoQueue, LaneQueue, LanesConfig, Queue, QueueKind,
+    WorkerClass,
+};
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -507,6 +510,17 @@ impl<T: Send + 'static> Dispatcher<T> {
             return Ok(None);
         }
         const DEFAULT_POOL_SIZE: usize = 256;
+        if let Some(QueueKind::Lanes(cfg)) = queue {
+            cfg.validate()?;
+        }
+        let reserved_pools: Vec<String> = match queue {
+            Some(QueueKind::Lanes(cfg)) => cfg.reserved_pools.clone(),
+            _ => Vec::new(),
+        };
+        if !reserved_pools.is_empty() && !matches!(executor, Some(ExecutorKind::RemotePool { .. }))
+        {
+            return Err("queue.reserved_pools is only valid on `type: remote` targets".to_string());
+        }
         let executor: Arc<dyn Executor<T>> = match executor {
             None => {
                 tracing::debug!(
@@ -545,7 +559,8 @@ impl<T: Send + 'static> Dispatcher<T> {
                 let callback_url = worker_server.callback_url(pool_name);
                 let concrete: Arc<dyn Executor<TargetResult>> = Arc::new(
                     RemotePoolExecutor::new(pool_name, heartbeat_timeout, worker_server)
-                        .with_callback_url(callback_url),
+                        .with_callback_url(callback_url)
+                        .with_reserved_pools(reserved_pools),
                 );
                 let any: Box<dyn Any> = Box::new(concrete);
                 *any.downcast::<Arc<dyn Executor<T>>>().map_err(|_| {
@@ -560,6 +575,7 @@ impl<T: Send + 'static> Dispatcher<T> {
             QueueKind::Fifo => Arc::new(FifoQueue::new()),
             QueueKind::CostWeighted => Arc::new(CostWeightedQueue::new()),
             QueueKind::AgePriority => Arc::new(AgePriorityQueue::new()),
+            QueueKind::Lanes(cfg) => Arc::new(LaneQueue::new(cfg.clone())),
         };
         Ok(Some(Self::new(queue, executor, queue_capacity)?))
     }

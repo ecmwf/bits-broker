@@ -30,7 +30,9 @@ use axum::http::{StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use tokio::sync::watch;
 
-fn validate_pool_name(name: &str) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+pub(crate) fn validate_pool_name(
+    name: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     if name.is_empty() {
         return Err("pool name must not be empty".into());
     }
@@ -97,6 +99,39 @@ impl WorkerServer {
 
     pub(crate) fn shutdown(&self) {
         let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Register a pool and the reserved paths that share its state in one step.
+    ///
+    /// The first entry is the pool itself and replaces any pool already registered
+    /// under that name, like [`register_pool`](Self::register_pool). The rest must
+    /// be free (and distinct), and nothing is registered unless all of them are.
+    pub fn register_pool_with_reserved(
+        &self,
+        entries: Vec<(String, Router)>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        for (name, _) in &entries {
+            validate_pool_name(name)?;
+        }
+        {
+            let mut pools = self.pools.write().unwrap_or_else(|p| p.into_inner());
+            let mut seen = std::collections::HashSet::new();
+            for (i, (name, _)) in entries.iter().enumerate() {
+                if !seen.insert(name.as_str()) {
+                    return Err(format!("pool '{name}' is listed twice").into());
+                }
+                if i > 0 && pools.contains_key(name) {
+                    return Err(format!("pool '{name}' is already registered").into());
+                }
+            }
+            for (name, router) in entries {
+                tracing::info!(pool = %name, "registered worker pool");
+                pools.insert(name, router);
+            }
+        }
+        self.ensure_started()
+            .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?;
+        Ok(())
     }
 
     pub fn register_pool(
@@ -263,6 +298,39 @@ mod tests {
     #[test]
     fn new_creates_without_panic() {
         let _ws = WorkerServer::new("127.0.0.1", 0);
+    }
+
+    #[tokio::test]
+    async fn register_with_reserved_never_replaces_a_reserved_name_and_is_all_or_nothing() {
+        let ws = WorkerServer::new("127.0.0.1", free_port().await);
+        let r = Router::new;
+        ws.register_pool_with_reserved(vec![("main".into(), r()), ("prio".into(), r())])
+            .unwrap();
+
+        // A taken reserved name fails and leaves the pool map untouched.
+        ws.register_pool("other", r()).unwrap();
+        let err = ws
+            .register_pool_with_reserved(vec![("main2".into(), r()), ("other".into(), r())])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already registered"), "{err}");
+        assert!(!available_pools_string(&ws.pools).contains("main2"));
+
+        assert!(
+            ws.register_pool_with_reserved(vec![("x".into(), r()), ("x".into(), r())])
+                .unwrap_err()
+                .to_string()
+                .contains("twice")
+        );
+        assert!(
+            ws.register_pool_with_reserved(vec![("ok".into(), r()), ("bad/name".into(), r())])
+                .is_err()
+        );
+        assert!(!available_pools_string(&ws.pools).contains("ok"));
+
+        // The pool itself may be re-registered (replace), as with register_pool.
+        ws.register_pool_with_reserved(vec![("main".into(), r())])
+            .unwrap();
     }
 
     #[tokio::test]

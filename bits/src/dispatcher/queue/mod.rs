@@ -5,22 +5,120 @@
 pub mod age_priority;
 pub mod cost_weighted;
 pub mod fifo;
+pub mod lanes;
 
 pub use age_priority::AgePriorityQueue;
 pub use cost_weighted::CostWeightedQueue;
 pub use fifo::FifoQueue;
+pub use lanes::{LaneQueue, LaneStats, LanesConfig};
 
 use async_trait::async_trait;
 
 use crate::job::Job;
 
 /// Selects the queue implementation to construct from config.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+///
+/// In YAML/JSON the simple kinds are plain strings (`fifo`, `cost_weighted`,
+/// `age_priority`); `lanes` takes options and is written as a map with
+/// `type: lanes` (see [`LanesConfig`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QueueKind {
     Fifo,
     CostWeighted,
     AgePriority,
+    Lanes(LanesConfig),
+}
+
+const QUEUE_KIND_NAMES: &[&str] = &["fifo", "cost_weighted", "age_priority", "lanes"];
+
+impl serde::Serialize for QueueKind {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        match self {
+            QueueKind::Fifo => serializer.serialize_str("fifo"),
+            QueueKind::CostWeighted => serializer.serialize_str("cost_weighted"),
+            QueueKind::AgePriority => serializer.serialize_str("age_priority"),
+            QueueKind::Lanes(cfg) => {
+                let mut value = serde_json::to_value(cfg).map_err(S::Error::custom)?;
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("type".into(), "lanes".into());
+                }
+                serde::Serialize::serialize(&value, serializer)
+            }
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for QueueKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        use serde_json::Value;
+
+        fn simple<E: Error>(name: &str) -> Result<QueueKind, E> {
+            match name {
+                "fifo" => Ok(QueueKind::Fifo),
+                "cost_weighted" => Ok(QueueKind::CostWeighted),
+                "age_priority" => Ok(QueueKind::AgePriority),
+                "lanes" => Err(E::custom(
+                    "queue `lanes` needs options: write it as a map with `type: lanes` and `priority_roles`",
+                )),
+                other => Err(E::unknown_variant(other, QUEUE_KIND_NAMES)),
+            }
+        }
+
+        match Value::deserialize(deserializer)? {
+            Value::String(name) => simple(&name),
+            Value::Object(mut map) => {
+                let ty = match map.remove("type") {
+                    Some(Value::String(ty)) => ty,
+                    Some(_) => return Err(D::Error::custom("queue `type` must be a string")),
+                    None => return Err(D::Error::missing_field("type")),
+                };
+                if ty == "lanes" {
+                    let cfg =
+                        LanesConfig::deserialize(Value::Object(map)).map_err(D::Error::custom)?;
+                    cfg.validate().map_err(D::Error::custom)?;
+                    Ok(QueueKind::Lanes(cfg))
+                } else {
+                    let kind = simple(&ty)?;
+                    match map.keys().next() {
+                        Some(key) => Err(D::Error::custom(format!(
+                            "queue `{ty}` takes no options (got `{key}`)"
+                        ))),
+                        None => Ok(kind),
+                    }
+                }
+            }
+            other => Err(D::Error::invalid_type(
+                serde::de::Unexpected::Other(match other {
+                    Value::Null => "null",
+                    Value::Bool(_) => "a boolean",
+                    Value::Number(_) => "a number",
+                    _ => "a sequence",
+                }),
+                &"a queue name or a map with `type`",
+            )),
+        }
+    }
+}
+
+/// Which kind of worker is asking a queue for a job. Only [`LaneQueue`] treats
+/// the classes differently; every other queue serves both the same way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerClass {
+    /// Takes any job (priority lane first, for queues with lanes).
+    General,
+    /// Takes only priority-lane jobs.
+    Reserved,
+}
+
+impl WorkerClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WorkerClass::General => "general",
+            WorkerClass::Reserved => "reserved",
+        }
+    }
 }
 
 /// A queue is a pure data structure: items go in via `enqueue` and come out
@@ -37,6 +135,22 @@ pub enum QueueKind {
 pub trait Queue: Send + Sync {
     fn enqueue(&self, job: Job);
     async fn dequeue(&self) -> Option<Job>;
+
+    /// Like [`dequeue`](Queue::dequeue), for a worker of the given class.
+    /// The default ignores the class.
+    async fn dequeue_for(&self, _class: WorkerClass) -> Option<Job> {
+        self.dequeue().await
+    }
+
+    /// The lane a job is (or would be) queued in, for queues with lanes.
+    fn lane_of(&self, _job: &Job) -> Option<&'static str> {
+        None
+    }
+
+    /// Lane depths and parked-worker counts, for queues with lanes.
+    fn lane_stats(&self) -> Option<LaneStats> {
+        None
+    }
 
     /// Shut the queue down. Future `enqueue` calls are dropped.
     /// Already-buffered items may be drained or dropped depending on

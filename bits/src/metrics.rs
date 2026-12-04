@@ -7,12 +7,13 @@
 //! Records measurements using the OpenTelemetry global meter provider.
 //! All instruments are no-ops when no provider is installed (tests, local dev).
 
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 
 use opentelemetry::metrics::{Counter, Histogram, Meter, UpDownCounter};
 use opentelemetry::{KeyValue, global};
 
+use crate::dispatcher::Queue;
 use crate::result::JobResult;
 
 const METER_NAME: &str = "bits";
@@ -29,7 +30,7 @@ pub struct HistogramBuckets {
     /// (`bits.job.duration.seconds` and the route_handle variant).
     pub duration: Vec<f64>,
     /// Boundaries for the dispatcher queue-wait histogram
-    /// (`bits.dispatcher.queue_wait.seconds`).
+    /// (`bits.dispatcher.queue_wait.seconds` and `bits.dispatcher.lane_queue_wait.seconds`).
     pub queue_wait: Vec<f64>,
 }
 
@@ -136,6 +137,108 @@ pub fn record_queue_dequeued(enqueued_at: Instant) {
     instruments
         .queue_wait_seconds
         .record(enqueued_at.elapsed().as_secs_f64(), &[]);
+}
+
+const POOL_KEY: &str = "pool";
+const LANE_KEY: &str = "lane";
+const CLASS_KEY: &str = "class";
+
+fn lane_queue_wait() -> &'static Histogram<f64> {
+    static INSTANCE: OnceLock<Histogram<f64>> = OnceLock::new();
+    INSTANCE.get_or_init(|| {
+        meter()
+            .f64_histogram("bits.dispatcher.lane_queue_wait.seconds")
+            .with_description(
+                "Time a job spent waiting in a lanes queue, by pool, lane and worker class",
+            )
+            .with_boundaries(HistogramBuckets::default().queue_wait)
+            .build()
+    })
+}
+
+/// Record a job leaving a lanes queue.
+pub fn record_lane_pick(pool: &str, lane: &'static str, class: &'static str, enqueued_at: Instant) {
+    lane_queue_wait().record(
+        enqueued_at.elapsed().as_secs_f64(),
+        &[
+            KeyValue::new(POOL_KEY, pool.to_owned()),
+            KeyValue::new(LANE_KEY, lane),
+            KeyValue::new(CLASS_KEY, class),
+        ],
+    );
+}
+
+static LANE_QUEUES: Mutex<Vec<(String, Weak<dyn Queue>)>> = Mutex::new(Vec::new());
+
+/// Track a lanes queue for the depth and parked-worker gauges. The gauges
+/// themselves are built on first use ([`ensure_lane_gauges`]), not here:
+/// queues are created while the config loads, which can be before the
+/// application installs its meter provider, and an instrument keeps the
+/// provider that was current when it was created.
+pub fn register_lane_queue(pool: &str, queue: Weak<dyn Queue>) {
+    LANE_QUEUES
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .push((pool.to_owned(), queue));
+}
+
+/// Build the lane gauges once. Call from a path that only runs after startup
+/// (a worker poll). One callback reports every registered queue.
+pub fn ensure_lane_gauges() {
+    static GAUGES: OnceLock<()> = OnceLock::new();
+    GAUGES.get_or_init(|| {
+        let snapshot = || -> Vec<(String, crate::dispatcher::queue::LaneStats)> {
+            LANE_QUEUES
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .iter()
+                .filter_map(|(pool, queue)| {
+                    let queue: Arc<dyn Queue> = queue.upgrade()?;
+                    Some((pool.clone(), queue.lane_stats()?))
+                })
+                .collect()
+        };
+        meter()
+            .u64_observable_gauge("bits.dispatcher.lane_depth")
+            .with_description("Jobs waiting in a lanes queue, by lane")
+            .with_callback(move |observer| {
+                for (pool, stats) in snapshot() {
+                    for (lane, n) in [
+                        ("priority", stats.priority_depth),
+                        ("normal", stats.normal_depth),
+                    ] {
+                        observer.observe(
+                            n as u64,
+                            &[
+                                KeyValue::new(POOL_KEY, pool.clone()),
+                                KeyValue::new(LANE_KEY, lane),
+                            ],
+                        );
+                    }
+                }
+            })
+            .build();
+        meter()
+            .u64_observable_gauge("bits.dispatcher.lane_workers_parked")
+            .with_description("Workers waiting for a job on a lanes queue, by worker class")
+            .with_callback(move |observer| {
+                for (pool, stats) in snapshot() {
+                    for (class, n) in [
+                        ("general", stats.general_parked),
+                        ("reserved", stats.reserved_parked),
+                    ] {
+                        observer.observe(
+                            n as u64,
+                            &[
+                                KeyValue::new(POOL_KEY, pool.clone()),
+                                KeyValue::new(CLASS_KEY, class),
+                            ],
+                        );
+                    }
+                }
+            })
+            .build();
+    });
 }
 
 /// Call for each stranded item when the dispatcher closes.
@@ -259,7 +362,8 @@ mod prometheus_export {
                     "bits.job.duration.seconds" | "bits.route_handle.job.duration.seconds" => {
                         buckets.duration.clone()
                     }
-                    "bits.dispatcher.queue_wait.seconds" => buckets.queue_wait.clone(),
+                    "bits.dispatcher.queue_wait.seconds"
+                    | "bits.dispatcher.lane_queue_wait.seconds" => buckets.queue_wait.clone(),
                     _ => return None,
                 };
                 Stream::builder()

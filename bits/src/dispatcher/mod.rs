@@ -6,7 +6,10 @@ pub mod executor;
 pub mod queue;
 
 pub use executor::{AsyncPoolExecutor, RemotePoolConfig, RemotePoolExecutor, ThreadPoolExecutor};
-pub use queue::{AgePriorityQueue, CostWeightedQueue, FifoQueue, Queue, QueueKind};
+pub use queue::{
+    AgePriorityQueue, CostWeightedQueue, FifoQueue, LaneQueue, LanesConfig, Queue, QueueKind,
+    WorkerClass,
+};
 
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
@@ -560,6 +563,7 @@ impl<T: Send + 'static> Dispatcher<T> {
             QueueKind::Fifo => Arc::new(FifoQueue::new()),
             QueueKind::CostWeighted => Arc::new(CostWeightedQueue::new()),
             QueueKind::AgePriority => Arc::new(AgePriorityQueue::new()),
+            QueueKind::Lanes(cfg) => Arc::new(LaneQueue::new(cfg.clone())),
         };
         Ok(Some(Self::new(queue, executor, queue_capacity)?))
     }

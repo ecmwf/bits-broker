@@ -143,7 +143,7 @@ routes:
 
 | Field | Values | Default |
 |-------|--------|---------|
-| `queue` | `fifo`, `cost_weighted`, `age_priority` | `fifo` |
+| `queue` | `fifo`, `cost_weighted`, `age_priority`, or a `lanes` map | `fifo` |
 | `executor.type` | `async_pool`, `thread_pool`, `remote_pool` | `async_pool` |
 | `executor.concurrency` | positive integer | 256 |
 
@@ -152,11 +152,44 @@ routes:
   determined by how many workers are polling.
 - `cost_weighted` ordering requires a `metadata["cost"]` value set by a prior transform.
 - `age_priority` ages waiting jobs into service while still making larger-cost jobs wait longer to gain queue priority.
+- `lanes` is a two-lane queue (priority and normal); see [Priority lanes](#priority-lanes).
 - `thread_pool` offloads work to dedicated OS threads. Use this for CPU-bound or blocking work.
 - `remote_pool` is only valid with `target::remote` and is auto-inserted when using that target
   type. Any other combination is rejected at config parse time.
 - For the remote worker HTTP API and worker lifecycle, see
   [External Workers](external-workers.md).
+
+### Priority lanes
+
+`queue: {type: lanes}` keeps two FIFO lanes, priority and normal, and picks the lane
+from the submitting user's roles:
+
+```yaml
+targets:
+  backend:
+    type: http
+    url: "http://my-service/api"
+    dispatcher:
+      queue:
+        type: lanes
+        max_priority_streak: 8        # optional, default 8, must be >= 1
+        priority_roles:               # realm -> roles
+          ecmwf: [priority, admin]
+```
+
+- A job is a priority job when its user's `auth.realm` is listed and `auth.roles`
+  contains any of that realm's listed roles. Roles of another realm never count.
+  Everything else, including anonymous users, goes to the normal lane. At least one
+  realm with at least one role is required.
+- Workers take priority jobs first. To keep a steady stream of priority jobs from
+  starving normal ones, after `max_priority_streak` priority jobs in a row a worker
+  takes one normal job if any is waiting. Order within a lane is FIFO.
+- The lane only changes the order in which queued jobs are picked up. It does not
+  reserve capacity: when every worker is busy, a priority job still waits for one to
+  finish.
+- The queue is per broker, like every queue: ordering is between the jobs queued on
+  the same broker.
+- `queue_capacity` and per-user limits apply to both lanes together.
 
 ### Per-user limits
 

@@ -177,6 +177,15 @@ targets:
           ecmwf: [priority, admin]
 ```
 
+Fields of `queue` when `type: lanes`:
+
+| Field | Required | Default | Meaning |
+|---|---|---|---|
+| `type` | yes | | `lanes` |
+| `priority_roles` | yes | | map of realm to a non-empty list of roles; a user holding any listed role of their own realm is a priority user |
+| `max_priority_streak` | no | `8` | workers take at most this many priority jobs in a row while a normal job waits (at least 1) |
+| `reserved_pools` | no | none | alias worker paths whose workers take only priority jobs; `type: remote` targets only, see [Reserved workers](external-workers.md#9-reserved-workers) |
+
 - A job is a priority job when its user's `auth.realm` is listed and `auth.roles`
   contains any of that realm's listed roles. Roles of another realm never count.
   Everything else, including anonymous users, goes to the normal lane. At least one

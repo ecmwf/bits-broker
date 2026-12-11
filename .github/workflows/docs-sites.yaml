@@ -3,13 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Builds mdBook docs and publishes them to ECMWF Sites:
-# - PRs get preview publish/unpublish under `bits/pull-requests`.
+# - PRs only build (no secrets); docs-preview.yaml publishes and removes the
+#   previews under `bits/pull-requests`.
 # - Pushes to `main`/tags publish canonical docs under `bits`.
 # - Manual runs are build-only by default; publish is opt-in.
 name: Docs Sites Publish
 
 on:
   pull_request:
+    # closed: no build, but docs-preview.yaml then removes the preview.
     types: [opened, synchronize, reopened, closed]
   push:
     branches:
@@ -39,9 +41,8 @@ permissions:
   contents: read
 
 jobs:
-  # Build docs for push/manual and all open PRs (including forks).
-  # Fork PRs do not publish previews because secrets are unavailable there.
-  # This artifact is consumed by preview/publish jobs when eligible.
+  # Build docs for push/manual and all open PRs (including forks), with no
+  # secrets. The artifact is consumed by publish-docs and docs-preview.yaml.
   build-docs:
     if: ${{ github.event_name == 'push' || github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.event.action != 'closed') }}
     runs-on: ubuntu-latest
@@ -53,15 +54,22 @@ jobs:
       artifact-id: ${{ steps.upload-docs.outputs.artifact-id }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
-      # Cache cargo install artifacts for mdBook tooling.
+      # The cached binaries build the docs that main and tags publish, so
+      # only pull request builds use the cache; publishing builds the tools
+      # from source.
       # Key includes pinned versions so tool upgrades refresh cache automatically.
       - name: Cache cargo install artifacts
-        uses: actions/cache@v4
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0 # zizmor: ignore[cache-poisoning] pull requests only, see the if above
         with:
           path: |
             ~/.cargo/bin
@@ -103,39 +111,10 @@ jobs:
 
       - name: Archive documentation
         id: upload-docs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: bits-broker-docs
           path: docs/book
-
-  # Publish PR preview docs and attach preview link to the PR.
-  preview-publish:
-    if: ${{ github.event_name == 'pull_request' && github.event.action != 'closed' && github.event.pull_request.head.repo.full_name == github.repository }}
-    needs: build-docs
-    permissions:
-      contents: read
-      pull-requests: write
-    uses: ecmwf/reusable-workflows/.github/workflows/pr-preview-publish.yml@5a1d1cb1442aa632f7823e4088d639b980627afc
-    with:
-      artifact-id: ${{ needs.build-docs.outputs.artifact-id }}
-      space: docs
-      name: bits
-      path: pull-requests
-      link-tag: PREVIEW-PUBLISH-BITS-DOCS
-      link-text: "Docs Preview"
-    secrets:
-      sites-token: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
-
-  # Remove preview docs when PR is closed to avoid stale preview content.
-  preview-unpublish:
-    if: ${{ github.event_name == 'pull_request' && github.event.action == 'closed' && github.event.pull_request.head.repo.full_name == github.repository }}
-    uses: ecmwf/reusable-workflows/.github/workflows/pr-preview-unpublish.yml@5a1d1cb1442aa632f7823e4088d639b980627afc
-    with:
-      space: docs
-      name: bits
-      path: pull-requests
-    secrets:
-      sites-token: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
 
   # Compute a safe publish id used for docs publish path segments.
   # This prevents malformed or path-like values from workflow inputs/tags.
@@ -151,15 +130,20 @@ jobs:
     steps:
       - name: Compute raw publish id
         id: raw
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PUBLISH_ID: ${{ inputs.publish_id }}
+          RUN_ID: ${{ github.run_id }}
         run: |
           set -euo pipefail
 
-          RAW_ID="${{ github.ref_name }}"
+          RAW_ID="$REF_NAME"
 
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_ID="${{ github.event.inputs.publish_id }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            RAW_ID="$INPUT_PUBLISH_ID"
             if [ -z "$RAW_ID" ]; then
-              RAW_ID="manual-${{ github.run_id }}"
+              RAW_ID="manual-$RUN_ID"
             fi
           fi
 
@@ -172,9 +156,10 @@ jobs:
 
       - name: Sanitize publish id
         id: sanitize
+        env:
+          RAW_ID: ${{ steps.raw.outputs.raw_id }}
         run: |
           set -euo pipefail
-          RAW_ID="${{ steps.raw.outputs.raw_id }}"
 
           # Keep only URL/path-safe chars and normalize repeated separators.
           SANITIZED="$(printf '%s' "$RAW_ID" | sed -E 's|/+|-|g; s|[^A-Za-z0-9._-]|-|g; s|-+|-|g; s|\.+|.|g; s|^[.-]+||; s|[.-]+$||')"
@@ -189,6 +174,9 @@ jobs:
   # Publish canonical docs on:
   # - push to main/tags, or
   # - manual run when publish=true.
+  # Runs in the docs-publish environment, which holds the Sites token and
+  # admits only main and version tags. Pull request previews are published
+  # by docs-preview.yaml, which runs from main.
   publish-docs:
     if: >-
       ${{
@@ -198,17 +186,51 @@ jobs:
     needs:
       - build-docs
       - compute-publish-id
-    uses: ecmwf/reusable-workflows/.github/workflows/docs-publish.yml@5a1d1cb1442aa632f7823e4088d639b980627afc
-    with:
-      artifact-id: ${{ needs.build-docs.outputs.artifact-id }}
-      space: docs
-      name: bits
-      path: ""
-      # Use sanitized id from compute-publish-id.
-      id: ${{ needs.compute-publish-id.outputs.publish-id }}
+    runs-on: ubuntu-latest
+    environment: docs-publish
+    env:
+      SITES_SPACE: docs
+      SITES_NAME: bits
+      # Sanitized id from compute-publish-id.
+      PUBLISH_ID: ${{ needs.compute-publish-id.outputs.publish-id }}
       # Keep stable aliases only for push events:
       # - tag publish => stable
       # - main publish => latest
-      softlink: ${{ github.event_name == 'push' && (github.ref_type == 'tag' && 'stable' || github.ref_name == 'main' && 'latest') || '' }}
-    secrets:
-      sites-token: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
+      SOFTLINK: ${{ github.event_name == 'push' && (github.ref_type == 'tag' && 'stable' || github.ref_name == 'main' && 'latest') || '' }}
+    steps:
+      - name: Download the built docs
+        id: get-artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build-docs.outputs.artifact-id }}
+          path: ${{ runner.temp }}/html
+          merge-multiple: true
+
+      - name: Publish to ECMWF Sites
+        uses: ecmwf/reusable-workflows/ecmwf-sites-upload@b592cba3427e8dfbd72ffaec01f8f363a84f81d5
+        with:
+          token: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
+          path: ${{ steps.get-artifact.outputs.download-path }}
+          remote_path: /${{ env.PUBLISH_ID }}
+          space: docs
+          name: bits
+
+      - name: Point the latest or stable link at this version
+        if: ${{ env.SOFTLINK != '' }}
+        env:
+          SITES_TOKEN: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsS -X PUT \
+            -H "Authorization: Bearer ${SITES_TOKEN}" \
+            -H "Accept: application/json" \
+            "https://sites.ecmwf.int/${SITES_SPACE}/${SITES_NAME}/s/api/v2/symlinks//${SOFTLINK}?force=true" \
+            -d "{\"target\": \"/${PUBLISH_ID}\"}"
+
+      - name: Update the version selector
+        uses: ecmwf/reusable-workflows/generate-version-selector@b592cba3427e8dfbd72ffaec01f8f363a84f81d5
+        with:
+          path: ""
+          space: docs
+          name: bits
+          sites-token: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}

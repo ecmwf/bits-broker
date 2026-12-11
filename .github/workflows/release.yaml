@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   release-setup:
@@ -22,7 +22,9 @@ jobs:
       should_release: ${{ steps.verify_tag.outputs.should_release }}
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
 
       - name: Extract package version and name
         id: get_version
@@ -48,10 +50,13 @@ jobs:
 
       - name: Verify tag matches Cargo version
         id: verify_tag
+        env:
+          TAG: ${{ github.ref_name }}
+          CARGO_VERSION: ${{ steps.get_version.outputs.package_version }}
         run: |
-          echo "Pushed tag: ${{ github.ref_name }}"
-          echo "Cargo version: ${{ steps.get_version.outputs.package_version }}"
-          if [ "${{ github.ref_name }}" = "${{ steps.get_version.outputs.package_version }}" ]; then
+          echo "Pushed tag: $TAG"
+          echo "Cargo version: $CARGO_VERSION"
+          if [ "$TAG" = "$CARGO_VERSION" ]; then
             echo "should_release=true" >> "$GITHUB_OUTPUT"
           else
             echo "should_release=false" >> "$GITHUB_OUTPUT"
@@ -62,9 +67,11 @@ jobs:
     needs: release-setup
     if: needs.release-setup.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release
     steps:
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ github.ref_name }}
           name: "${{ needs.release-setup.outputs.package_name }} v${{ needs.release-setup.outputs.package_version }}"

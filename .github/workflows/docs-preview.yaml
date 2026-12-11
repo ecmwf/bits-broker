@@ -1,0 +1,151 @@
+# SPDX-FileCopyrightText: 2026 European Centre for Medium-Range Weather Forecasts (ECMWF)
+#
+# SPDX-License-Identifier: Apache-2.0
+
+name: Docs Preview
+
+# Publishes the docs that "Docs Sites Publish" built for a pull request to
+# sites.ecmwf.int/docs/bits/pull-requests/PR-<number>, and removes the
+# preview once the pull request is closed. A manual run removes the preview
+# of a closed pull request by number.
+#
+# Building and publishing are split on purpose. The pull request workflow
+# builds the docs without any token. This workflow is started by its
+# completion and GitHub always runs it from the default branch, whatever
+# the pull request changed, so only reviewed code handles the Sites token.
+# It runs in the docs-publish environment, which admits main only.
+
+on:
+  # zizmor: ignore[dangerous-triggers] no checkout; the artifact is only uploaded as files
+  workflow_run:
+    workflows: ["Docs Sites Publish"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request whose preview to remove (it must be closed)"
+        required: true
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-preview-${{ github.event.workflow_run.head_branch || inputs.pr }}
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    # Pull requests from this repository only; forks are skipped, as before.
+    if: >-
+      ${{
+        github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.event == 'pull_request' &&
+         github.event.workflow_run.head_repository.full_name == github.repository)
+      }}
+    runs-on: ubuntu-latest
+    environment: docs-publish
+    permissions:
+      contents: read
+      actions: read # download the artifact of the pull request run
+      pull-requests: write # put the preview link in the description
+    env:
+      SITES_SPACE: docs
+      SITES_NAME: bits
+      PREVIEW_DIR: pull-requests
+    steps:
+      - name: Identify the pull request
+        id: pr
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_PR: ${{ inputs.pr }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            PR_NUMBER="$INPUT_PR"
+            RUN_CONCLUSION=none
+          elif [ -z "$PR_NUMBER" ]; then
+            # The run of a closed pull request carries no pull request,
+            # nor does one whose branch is gone: find it by branch and commit.
+            PR_NUMBER=$(gh api -X GET "repos/${REPO}/pulls" -f state=all \
+              -f "head=${REPO%%/*}:${HEAD_BRANCH}" \
+              --jq "[.[] | select(.head.sha == \"${HEAD_SHA}\")][0].number // empty")
+            if [ -z "$PR_NUMBER" ]; then
+              echo "No pull request of this repository matches the run; nothing to do."
+              echo "action=none" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::Unexpected pull request number '$PR_NUMBER'"
+            exit 1
+          fi
+          state=$(gh api "repos/${REPO}/pulls/${PR_NUMBER}" --jq .state)
+          if [ "$state" = "open" ] && [ "$RUN_CONCLUSION" = "success" ]; then
+            action=publish
+          elif [ "$state" = "closed" ]; then
+            action=unpublish
+          else
+            action=none
+          fi
+          echo "Pull request #${PR_NUMBER} is ${state}; build ${RUN_CONCLUSION}: ${action}"
+          {
+            echo "number=${PR_NUMBER}"
+            echo "action=${action}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download the built docs
+        if: ${{ steps.pr.outputs.action == 'publish' }}
+        id: get-artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bits-broker-docs
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/html
+
+      - name: Publish the preview to ECMWF Sites
+        if: ${{ steps.pr.outputs.action == 'publish' }}
+        uses: ecmwf/reusable-workflows/ecmwf-sites-upload@b592cba3427e8dfbd72ffaec01f8f363a84f81d5
+        with:
+          token: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
+          path: ${{ steps.get-artifact.outputs.download-path }}
+          remote_path: pull-requests/PR-${{ steps.pr.outputs.number }}
+          space: docs
+          name: bits
+
+      - name: Link the preview in the pull request description
+        if: ${{ steps.pr.outputs.action == 'publish' }}
+        uses: ecmwf/reusable-workflows/update-pr-description@b592cba3427e8dfbd72ffaec01f8f363a84f81d5
+        with:
+          text: |-
+            Docs Preview
+            https://sites.ecmwf.int/docs/bits/pull-requests/PR-${{ steps.pr.outputs.number }}
+          marker: PREVIEW-PUBLISH-BITS-DOCS
+          repo: ${{ github.repository }}
+          pr: ${{ steps.pr.outputs.number }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Remove the preview of a closed pull request
+        if: ${{ steps.pr.outputs.action == 'unpublish' }}
+        env:
+          SITES_TOKEN: ${{ secrets.ECMWF_SITES_DOCS_BITS_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          set -euo pipefail
+          code=$(curl -sS -o "$RUNNER_TEMP/delete.json" -w '%{http_code}' -X DELETE \
+            -H "Authorization: Bearer ${SITES_TOKEN}" \
+            -H "Accept: application/json" \
+            "https://sites.ecmwf.int/${SITES_SPACE}/${SITES_NAME}/s/api/v2/files/${PREVIEW_DIR}/PR-${PR_NUMBER}")
+          case "$code" in
+            2??) echo "Removed the preview of pull request #${PR_NUMBER}." ;;
+            404) echo "No preview to remove for pull request #${PR_NUMBER}." ;;
+            *) echo "::error::Removing the preview failed with HTTP ${code}."; cat "$RUNNER_TEMP/delete.json"; exit 1 ;;
+          esac
